@@ -12,5 +12,23 @@ public class SearchEverywhere : ModuleRules
 				"Core"
 			}
 		);
+
+		PrivateDependencyModuleNames.AddRange(
+			new string[]
+			{
+				"AppFramework",
+				"AssetRegistry",
+				"ContentBrowser",
+				"CoreUObject",
+				"Engine",
+				"InputCore",
+				"LevelEditor",
+				"Settings",
+				"Slate",
+				"SlateCore",
+				"ToolMenus",
+				"UnrealEd"
+			}
+		);
 	}
 }
