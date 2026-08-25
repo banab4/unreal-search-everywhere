@@ -32,6 +32,15 @@ public:
 	const TArray<FSearchEverywhereResultPtr>& GetAllResults() const { return AllResults; }
 
 private:
+	void InvalidateSearchCache() const;
+
 	TArray<TUniquePtr<ISearchEverywhereProvider>> Providers;
 	TArray<FSearchEverywhereResultPtr> AllResults;
+
+	// Full match set of the previous search, narrowed further when the query only grows.
+	mutable TArray<int32> CachedMatchIndices;
+	mutable TArray<int32> ScratchMatchIndices;
+	mutable FString CachedNormalizedQuery;
+	mutable TOptional<ESearchEverywhereResultKind> CachedKindFilter;
+	mutable bool bCachedMatchesValid = false;
 };

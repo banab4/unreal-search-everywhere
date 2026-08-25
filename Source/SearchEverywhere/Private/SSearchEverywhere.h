@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "SearchEverywhereModel.h"
+#include "Types/SlateEnums.h"
 #include "Widgets/SCompoundWidget.h"
 #include "Widgets/Views/SListView.h"
 
@@ -46,6 +47,9 @@ public:
 
 private:
 	void RefreshResults();
+	bool ConsumePendingQuery();
+	void FlushPendingSearch();
+	EActiveTimerReturnType HandleSearchDebounceElapsed(double CurrentTime, float DeltaTime);
 	void HandleTabChanged(ETab NewTab);
 	void CycleTab(int32 Delta);
 	TOptional<ESearchEverywhereResultKind> GetKindFilter() const;
@@ -65,6 +69,9 @@ private:
 	TSharedPtr<SEditableTextBox> SearchBox;
 	TSharedPtr<SSearchEverywhereResultsList> ResultsList;
 	TArray<FSearchEverywhereResultPtr> FilteredResults;
+	TSharedPtr<FActiveTimerHandle> SearchDebounceHandle;
 	FString CurrentQuery;
+	FString PendingQuery;
+	bool bHasPendingQuery = false;
 	ETab ActiveTab = ETab::All;
 };

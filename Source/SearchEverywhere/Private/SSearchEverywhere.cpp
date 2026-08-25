@@ -14,6 +14,12 @@
 
 #define LOCTEXT_NAMESPACE "SSearchEverywhere"
 
+namespace SearchEverywhere
+{
+	// Search once after typing settles instead of rescanning every result per character.
+	constexpr float SearchDebounceSeconds = 0.06f;
+}
+
 class SSearchEverywhereResultsList final : public SListView<FSearchEverywhereResultPtr>
 {
 public:
@@ -181,6 +187,8 @@ FReply SSearchEverywhere::OnPreviewKeyDown(const FGeometry& Geometry, const FKey
 		&& !KeyEvent.IsAltDown()
 		&& !KeyEvent.IsCommandDown())
 	{
+		// The tab change refreshes on its own, so only adopt the pending query and let it search once.
+		ConsumePendingQuery();
 		CycleTab(KeyEvent.IsShiftDown() ? -1 : 1);
 		return FReply::Handled();
 	}
@@ -190,6 +198,7 @@ FReply SSearchEverywhere::OnPreviewKeyDown(const FGeometry& Geometry, const FKey
 		&& !KeyEvent.IsAltDown()
 		&& !KeyEvent.IsCommandDown())
 	{
+		FlushPendingSearch();
 		MoveSelectionByPage(KeyEvent.GetKey() == EKeys::PageDown ? 1 : -1);
 		return FReply::Handled();
 	}
@@ -225,15 +234,15 @@ int32 SSearchEverywhere::GetSelectedResultIndex() const
 
 void SSearchEverywhere::SetQuery(const FString& Query)
 {
-	CurrentQuery = Query;
 	if (SearchBox.IsValid())
 	{
+		// SetText routes through HandleQueryChanged and schedules the debounce, which is consumed right below.
 		SearchBox->SetText(FText::FromString(Query));
 	}
-	else
-	{
-		RefreshResults();
-	}
+
+	PendingQuery = Query;
+	bHasPendingQuery = true;
+	FlushPendingSearch();
 }
 
 void SSearchEverywhere::RefreshResults()
@@ -310,10 +319,56 @@ TOptional<ESearchEverywhereResultKind> SSearchEverywhere::GetKindFilter() const
 	}
 }
 
+bool SSearchEverywhere::ConsumePendingQuery()
+{
+	if (SearchDebounceHandle.IsValid())
+	{
+		UnRegisterActiveTimer(SearchDebounceHandle.ToSharedRef());
+		SearchDebounceHandle.Reset();
+	}
+
+	if (!bHasPendingQuery)
+	{
+		return false;
+	}
+
+	bHasPendingQuery = false;
+	CurrentQuery = PendingQuery;
+	return true;
+}
+
+void SSearchEverywhere::FlushPendingSearch()
+{
+	if (ConsumePendingQuery())
+	{
+		RefreshResults();
+	}
+}
+
+EActiveTimerReturnType SSearchEverywhere::HandleSearchDebounceElapsed(const double CurrentTime, const float DeltaTime)
+{
+	SearchDebounceHandle.Reset();
+	if (bHasPendingQuery)
+	{
+		bHasPendingQuery = false;
+		CurrentQuery = PendingQuery;
+		RefreshResults();
+	}
+	return EActiveTimerReturnType::Stop;
+}
+
 void SSearchEverywhere::HandleQueryChanged(const FText& NewText)
 {
-	CurrentQuery = NewText.ToString();
-	RefreshResults();
+	PendingQuery = NewText.ToString();
+	bHasPendingQuery = true;
+
+	if (SearchDebounceHandle.IsValid())
+	{
+		UnRegisterActiveTimer(SearchDebounceHandle.ToSharedRef());
+	}
+	SearchDebounceHandle = RegisterActiveTimer(
+		SearchEverywhere::SearchDebounceSeconds,
+		FWidgetActiveTimerDelegate::CreateSP(this, &SSearchEverywhere::HandleSearchDebounceElapsed));
 }
 
 FReply SSearchEverywhere::HandleSearchKeyDown(const FGeometry& Geometry, const FKeyEvent& KeyEvent)
@@ -325,16 +380,19 @@ FReply SSearchEverywhere::HandleSearchKeyDown(const FGeometry& Geometry, const F
 	}
 	if (KeyEvent.GetKey() == EKeys::Down)
 	{
+		FlushPendingSearch();
 		MoveSelection(1);
 		return FReply::Handled();
 	}
 	if (KeyEvent.GetKey() == EKeys::Up)
 	{
+		FlushPendingSearch();
 		MoveSelection(-1);
 		return FReply::Handled();
 	}
 	if (KeyEvent.GetKey() == EKeys::Enter)
 	{
+		FlushPendingSearch();
 		ExecuteSelected(KeyEvent.IsShiftDown());
 		return FReply::Handled();
 	}

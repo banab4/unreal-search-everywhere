@@ -3,6 +3,7 @@
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/Commands/UICommandList.h"
 #include "HAL/IConsoleManager.h"
+#include "HAL/PlatformTime.h"
 #include "LevelEditor.h"
 #include "Logging/LogMacros.h"
 #include "SearchEverywhereCommands.h"
@@ -189,21 +190,72 @@ void FSearchEverywhereModule::RegisterConsoleCommands()
 
 	DumpConsoleCommand = ConsoleManager.RegisterConsoleCommand(
 		TEXT("SearchEverywhere.Dump"),
-		TEXT("Log provider counts and matching Search Everywhere results. Optional arguments are used as the query."),
+		TEXT("Log provider counts and matching Search Everywhere results. A leading kind=<asset|actor|action|settings|console> limits the result kind; remaining arguments are the query."),
 		FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
 		{
 			FSearchEverywhereModel Model;
+			const double RefreshStart = FPlatformTime::Seconds();
 			Model.Refresh();
+			const double RefreshMilliseconds = (FPlatformTime::Seconds() - RefreshStart) * 1000.0;
+
 			const FSearchEverywhereResultCounts Counts = Model.GetCounts();
-			const FString Query = FString::Join(Args, TEXT(" "));
-			TArray<FSearchEverywhereResultPtr> Results;
-			Model.Search(Query, Results, 20);
-			UE_LOG(LogSearchEverywhere, Display, TEXT("Provider snapshot: Assets=%d Actors=%d Actions=%d Settings=%d Console=%d Total=%d Query='%s' Matches=%d"),
-				Counts.Assets, Counts.Actors, Counts.Actions, Counts.Settings, Counts.Consoles, Counts.Total(), *Query, Results.Num());
-			for (const FSearchEverywhereResultPtr& Result : Results)
+
+			TArray<FString> QueryArgs = Args;
+			TOptional<ESearchEverywhereResultKind> KindFilter;
+			if (QueryArgs.Num() > 0 && QueryArgs[0].StartsWith(TEXT("kind="), ESearchCase::IgnoreCase))
 			{
-				UE_LOG(LogSearchEverywhere, Display, TEXT("Result Kind=%s Title='%s' Identity='%s'"),
-					*SearchEverywhereKindToString(Result->Kind), *Result->Title, *Result->DebugIdentity);
+				const FString KindName = QueryArgs[0].RightChop(5);
+				const ESearchEverywhereResultKind Kinds[] = {
+					ESearchEverywhereResultKind::Asset,
+					ESearchEverywhereResultKind::Actor,
+					ESearchEverywhereResultKind::Action,
+					ESearchEverywhereResultKind::Settings,
+					ESearchEverywhereResultKind::Console};
+				for (const ESearchEverywhereResultKind Kind : Kinds)
+				{
+					if (KindName.Equals(SearchEverywhereKindToString(Kind), ESearchCase::IgnoreCase))
+					{
+						KindFilter = Kind;
+						break;
+					}
+				}
+				if (!KindFilter.IsSet())
+				{
+					UE_LOG(LogSearchEverywhere, Warning, TEXT("Unknown result kind '%s'; searching every kind."), *KindName);
+				}
+				QueryArgs.RemoveAt(0);
+			}
+			const FString Query = FString::Join(QueryArgs, TEXT(" "));
+			UE_LOG(LogSearchEverywhere, Display, TEXT("Provider snapshot: Assets=%d Actors=%d Actions=%d Settings=%d Console=%d Total=%d Refresh=%.1f ms"),
+				Counts.Assets, Counts.Actors, Counts.Actions, Counts.Settings, Counts.Consoles, Counts.Total(), RefreshMilliseconds);
+
+			// Walk the query one character at a time so each line is the cost of one keystroke,
+			// including the narrowing that a growing query allows.
+			TArray<FSearchEverywhereResultPtr> Results;
+			for (int32 Length = 0; Length <= Query.Len(); ++Length)
+			{
+				const FString Prefix = Query.Left(Length);
+				const double SearchStart = FPlatformTime::Seconds();
+				Model.Search(Prefix, Results, 100, KindFilter);
+				const double SearchMilliseconds = (FPlatformTime::Seconds() - SearchStart) * 1000.0;
+				UE_LOG(LogSearchEverywhere, Display, TEXT("Keystroke '%s': %d shown in %.2f ms"),
+					*Prefix, Results.Num(), SearchMilliseconds);
+			}
+
+			// Repeat the full query with a cold cache to separate the narrowed path from a full scan.
+			Model.Search(FString(), Results, 100, KindFilter);
+			const double ColdStart = FPlatformTime::Seconds();
+			Model.Search(Query, Results, 100, KindFilter);
+			const double ColdMilliseconds = (FPlatformTime::Seconds() - ColdStart) * 1000.0;
+			UE_LOG(LogSearchEverywhere, Display, TEXT("Cold full scan '%s': %d shown in %.2f ms"),
+				*Query, Results.Num(), ColdMilliseconds);
+
+			const int32 DetailCount = FMath::Min(Results.Num(), 30);
+			for (int32 Index = 0; Index < DetailCount; ++Index)
+			{
+				const FSearchEverywhereResultPtr& Result = Results[Index];
+				UE_LOG(LogSearchEverywhere, Display, TEXT("Result %2d Kind=%s Title='%s' Identity='%s'"),
+					Index, *SearchEverywhereKindToString(Result->Kind), *Result->Title, *Result->DebugIdentity);
 			}
 		}),
 		ECVF_Default);

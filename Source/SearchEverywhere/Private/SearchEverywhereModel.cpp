@@ -417,11 +417,26 @@ namespace SearchEverywhere
 
 			const TSharedPtr<FExtender> Extenders = LevelEditorModule.GetMenuExtensibilityManager()->GetAllExtenders();
 			const FToolMenuContext MenuContext(CommandList, Extenders);
-			UToolMenu* GeneratedMainMenu = ToolMenus->GenerateMenu(FName(TEXT("LevelEditor.MainMenu")), MenuContext);
-			VisitGeneratedMenuEntries(
-				ToolMenus,
-				GeneratedMainMenu,
-				TArray<FString>(),
+
+			// The main menu is not the only surface a tool registers into. Toolbars carry entries that
+			// never appear in a menu, so walk each root and let the breadcrumb say where it came from.
+			struct FMenuRoot
+			{
+				const TCHAR* MenuName;
+				const TCHAR* Breadcrumb;
+			};
+			static const FMenuRoot MenuRoots[] = {
+				{TEXT("LevelEditor.MainMenu"), TEXT("Main Menu")},
+				{TEXT("LevelEditor.LevelEditorToolBar.PlayToolBar"), TEXT("Toolbar > Play")},
+				{TEXT("LevelEditor.LevelEditorToolBar.ModesToolBar"), TEXT("Toolbar > Modes")},
+				{TEXT("LevelEditor.LevelEditorToolBar.AssetsToolBar"), TEXT("Toolbar > Assets")},
+				{TEXT("LevelEditor.LevelEditorToolBar.SettingsToolbar"), TEXT("Toolbar > Settings")},
+				{TEXT("LevelEditor.LevelEditorToolBar.Cinematics"), TEXT("Toolbar > Cinematics")},
+				{TEXT("LevelEditor.LevelEditorToolBar.User"), TEXT("Toolbar")},
+				{TEXT("LevelEditor.StatusBar.ToolBar"), TEXT("Status Bar")},
+			};
+
+			const auto VisitMenuEntry =
 				[&OutResults, &SeenCommands, &SeenPresentations](const UToolMenu& Menu, const FToolMenuEntry& Entry, const TArray<FString>& BreadcrumbSegments)
 					{
 						if (Entry.Visibility.IsSet() && Entry.Visibility.Get() != EVisibility::Visible)
@@ -476,71 +491,90 @@ namespace SearchEverywhere
 						};
 						OutResults.Add(MoveTemp(Result));
 						return true;
-					});
+					};
 
-			const TSharedRef<FGlobalTabmanager> GlobalTabManager = FGlobalTabmanager::Get();
-			for (const TWeakPtr<FTabSpawnerEntry>& WeakSpawner : GlobalTabManager->CollectSpawners())
+			for (const FMenuRoot& MenuRoot : MenuRoots)
 			{
-				const TSharedPtr<FTabSpawnerEntry> Spawner = WeakSpawner.Pin();
-				if (!Spawner.IsValid() || Spawner->IsHidden())
-				{
-					continue;
-				}
+				UToolMenu* GeneratedMenu = ToolMenus->GenerateMenu(FName(MenuRoot.MenuName), MenuContext);
+				VisitGeneratedMenuEntries(ToolMenus, GeneratedMenu, {FString(MenuRoot.Breadcrumb)}, VisitMenuEntry);
+			}
 
-				const FUIAction TabAction = GlobalTabManager->GetUIActionForTabSpawnerMenuEntry(Spawner);
-				if (!TabAction.IsBound() || !TabAction.CanExecute() || TabAction.IsVisible() != EVisibility::Visible)
-				{
-					continue;
-				}
+			// Tabs live in two managers: nomad tabs in the global one, and level-editor tabs in the
+			// level editor's own. Collecting only the global manager misses every tool that registers
+			// through FLevelEditorModule::GetLevelEditorTabManager.
+			TArray<TSharedPtr<FTabManager>> TabManagers;
+			TabManagers.Add(FGlobalTabmanager::Get());
+			if (const TSharedPtr<FTabManager> LevelEditorTabManager = LevelEditorModule.GetLevelEditorTabManager())
+			{
+				TabManagers.Add(LevelEditorTabManager);
+			}
 
-				const FString Label = Spawner->GetDisplayName().ToString();
-				if (Label.IsEmpty())
+			for (const TSharedPtr<FTabManager>& TabManager : TabManagers)
+			{
+				for (const TWeakPtr<FTabSpawnerEntry>& WeakSpawner : TabManager->CollectSpawners())
 				{
-					continue;
-				}
-
-				const FString ToolTip = Spawner->GetTooltipText().ToString();
-				const FString PresentationKey = (Label + TEXT("|") + ToolTip).ToLower();
-				if (SeenPresentations.Contains(PresentationKey))
-				{
-					continue;
-				}
-
-				const FString TabType = Spawner->GetTabType().ToString();
-				const FString Identity = FString::Printf(TEXT("TabSpawner:%s"), *TabType);
-				if (SeenCommands.Contains(Identity))
-				{
-					continue;
-				}
-
-				SeenCommands.Add(Identity);
-				SeenPresentations.Add(PresentationKey);
-				TArray<FString> BreadcrumbSegments = {TEXT("Editor"), TEXT("Tabs")};
-				TArray<FString> WorkspaceSegments;
-				for (TSharedPtr<FWorkspaceItem> Parent = Spawner->GetParent(); Parent.IsValid(); Parent = Parent->GetParent())
-				{
-					const FString ParentLabel = Parent->GetDisplayName().ToString();
-					if (!ParentLabel.IsEmpty())
+					const TSharedPtr<FTabSpawnerEntry> Spawner = WeakSpawner.Pin();
+					// A hidden spawner is only kept out of the Window menu; it is still a tab worth finding.
+					if (!Spawner.IsValid())
 					{
-						WorkspaceSegments.Insert(ParentLabel, 0);
+						continue;
 					}
+
+					const FUIAction TabAction = TabManager->GetUIActionForTabSpawnerMenuEntry(Spawner);
+					if (!TabAction.IsBound() || !TabAction.CanExecute() || TabAction.IsVisible() != EVisibility::Visible)
+					{
+						continue;
+					}
+
+					const FString Label = Spawner->GetDisplayName().ToString();
+					if (Label.IsEmpty())
+					{
+						continue;
+					}
+
+					const FString ToolTip = Spawner->GetTooltipText().ToString();
+					const FString PresentationKey = (Label + TEXT("|") + ToolTip).ToLower();
+					if (SeenPresentations.Contains(PresentationKey))
+					{
+						continue;
+					}
+
+					const FString TabType = Spawner->GetTabType().ToString();
+					const FString Identity = FString::Printf(TEXT("TabSpawner:%s"), *TabType);
+					if (SeenCommands.Contains(Identity))
+					{
+						continue;
+					}
+
+					SeenCommands.Add(Identity);
+					SeenPresentations.Add(PresentationKey);
+					TArray<FString> BreadcrumbSegments = {TEXT("Editor"), TEXT("Tabs")};
+					TArray<FString> WorkspaceSegments;
+					for (TSharedPtr<FWorkspaceItem> Parent = Spawner->GetParent(); Parent.IsValid(); Parent = Parent->GetParent())
+					{
+						const FString ParentLabel = Parent->GetDisplayName().ToString();
+						if (!ParentLabel.IsEmpty())
+						{
+							WorkspaceSegments.Insert(ParentLabel, 0);
+						}
+					}
+					BreadcrumbSegments.Append(WorkspaceSegments);
+					FSearchEverywhereResultPtr Result = MakeShared<FSearchEverywhereResult>();
+					Result->Kind = ESearchEverywhereResultKind::Action;
+					Result->Title = Label;
+					Result->Subtitle = JoinBreadcrumb(BreadcrumbSegments);
+					Result->SearchText = FString::Printf(TEXT("%s %s %s %s"), *Label, *ToolTip, *TabType, *Result->Subtitle);
+					Result->DebugIdentity = Identity;
+					Result->CanExecuteAction = [TabAction]()
+					{
+						return TabAction.IsBound() && TabAction.CanExecute() && TabAction.IsVisible() == EVisibility::Visible;
+					};
+					Result->ExecuteAction = [TabAction]()
+					{
+						TabAction.Execute();
+					};
+					OutResults.Add(MoveTemp(Result));
 				}
-				BreadcrumbSegments.Append(WorkspaceSegments);
-				FSearchEverywhereResultPtr Result = MakeShared<FSearchEverywhereResult>();
-				Result->Kind = ESearchEverywhereResultKind::Action;
-				Result->Title = Label;
-				Result->Subtitle = JoinBreadcrumb(BreadcrumbSegments);
-				Result->SearchText = FString::Printf(TEXT("%s %s %s %s"), *Label, *ToolTip, *TabType, *Result->Subtitle);
-				Result->DebugIdentity = Identity;
-				Result->CanExecuteAction = [TabAction]()
-				{
-					return TabAction.IsBound() && TabAction.CanExecute() && TabAction.IsVisible() == EVisibility::Visible;
-				};
-				Result->ExecuteAction = [TabAction]()
-				{
-					TabAction.Execute();
-				};
-				OutResults.Add(MoveTemp(Result));
 			}
 		}
 	};
@@ -625,25 +659,145 @@ namespace SearchEverywhere
 		}
 	};
 
-	int32 ScoreToken(const FString& NormalizedTitle, const FString& NormalizedSearchText, const FString& Token)
+	// Matches a token as an initialism, so sew reaches SearchEverywhereWidget and bpchar reaches BP_Character.
+	// The first token character must start a word; each later one either continues the previous match or
+	// starts another word. Returns how many characters landed on a word start, or INDEX_NONE for no match.
+	int32 MatchWordBoundarySequence(const FString& Title, const FString& NormalizedToken)
 	{
-		if (NormalizedTitle == Token)
+		const int32 TitleLength = Title.Len();
+		const int32 TokenLength = NormalizedToken.Len();
+		if (TokenLength == 0 || TitleLength < TokenLength)
+		{
+			return INDEX_NONE;
+		}
+
+		int32 TokenIndex = 0;
+		int32 PreviousMatch = INDEX_NONE;
+		int32 BoundaryHits = 0;
+		for (int32 Index = 0; Index < TitleLength && TokenIndex < TokenLength; ++Index)
+		{
+			if (FChar::ToLower(Title[Index]) != NormalizedToken[TokenIndex])
+			{
+				continue;
+			}
+
+			const bool bContinuesRun = PreviousMatch != INDEX_NONE && Index == PreviousMatch + 1;
+			const bool bStartsWord = SearchEverywhereIsWordBoundary(Title, Index);
+			if (!bContinuesRun && !bStartsWord)
+			{
+				continue;
+			}
+
+			if (bStartsWord)
+			{
+				++BoundaryHits;
+			}
+			PreviousMatch = Index;
+			++TokenIndex;
+		}
+
+		return TokenIndex == TokenLength ? BoundaryHits : INDEX_NONE;
+	}
+
+	// A query token plus the masks that let a candidate be rejected without touching its strings.
+	struct FQueryToken
+	{
+		FString Text;
+		uint64 Mask = 0;
+		uint64 FirstCharBit = 0;
+	};
+
+	// The normalized haystacks are already lowercased, so case-sensitive comparison avoids a redundant
+	// per-character fold. Initialism matches rank below a literal title substring but above a path hit.
+	int32 ScoreToken(const FSearchEverywhereResult& Result, const FQueryToken& Token)
+	{
+		if (Result.NormalizedTitle.Equals(Token.Text, ESearchCase::CaseSensitive))
 		{
 			return 1000;
 		}
-		if (NormalizedTitle.StartsWith(Token))
+		if (Result.NormalizedTitle.StartsWith(Token.Text, ESearchCase::CaseSensitive))
 		{
 			return 700;
 		}
-		if (NormalizedTitle.Contains(Token))
+		if (Result.NormalizedTitle.Contains(Token.Text, ESearchCase::CaseSensitive))
 		{
 			return 500;
 		}
-		if (NormalizedSearchText.Contains(Token))
+
+		// The boundary scan walks the whole title, so gate it on two constant-time necessary
+		// conditions: the title must hold every token character, and some word must start with the
+		// token's first character. Without this the scan runs on every candidate a substring misses.
+		if ((Result.TitleCharMask & Token.Mask) == Token.Mask
+			&& (Result.TitleBoundaryCharMask & Token.FirstCharBit) != 0)
+		{
+			const int32 BoundaryHits = MatchWordBoundarySequence(Result.Title, Token.Text);
+			if (BoundaryHits != INDEX_NONE)
+			{
+				return 380 + FMath::Min(BoundaryHits * 30, 110);
+			}
+		}
+
+		if (Result.NormalizedSearchText.Contains(Token.Text, ESearchCase::CaseSensitive))
 		{
 			return 250;
 		}
 		return INDEX_NONE;
+	}
+
+	struct FScoredCandidate
+	{
+		int32 Index = INDEX_NONE;
+		int32 Score = 0;
+	};
+
+	// Keep more candidates than are shown so the list still fills up after non-executable ones are dropped.
+	int32 GetSelectionBudget(const int32 MaxResults)
+	{
+		return MaxResults * 2 + 32;
+	}
+
+	// Bounded heap that keeps the best N candidates without sorting every match. The root is the worst kept candidate.
+	template <typename PredicateType>
+	void SiftUpWorst(TArray<FScoredCandidate>& Heap, int32 Index, const PredicateType& IsWorse)
+	{
+		while (Index > 0)
+		{
+			const int32 ParentIndex = (Index - 1) / 2;
+			if (!IsWorse(Heap[Index], Heap[ParentIndex]))
+			{
+				break;
+			}
+			Swap(Heap[Index], Heap[ParentIndex]);
+			Index = ParentIndex;
+		}
+	}
+
+	template <typename PredicateType>
+	void SiftDownWorst(TArray<FScoredCandidate>& Heap, int32 Index, const PredicateType& IsWorse)
+	{
+		const int32 Count = Heap.Num();
+		for (;;)
+		{
+			const int32 LeftIndex = Index * 2 + 1;
+			if (LeftIndex >= Count)
+			{
+				break;
+			}
+
+			int32 WorstIndex = IsWorse(Heap[LeftIndex], Heap[Index]) ? LeftIndex : Index;
+			const int32 RightIndex = LeftIndex + 1;
+			if (RightIndex < Count && IsWorse(Heap[RightIndex], Heap[WorstIndex]))
+			{
+				WorstIndex = RightIndex;
+			}
+
+			if (WorstIndex == Index)
+			{
+				break;
+			}
+			Swap(Heap[Index], Heap[WorstIndex]);
+			Index = WorstIndex;
+		}
 	}
 }
 
@@ -658,11 +812,29 @@ FSearchEverywhereModel::FSearchEverywhereModel()
 
 void FSearchEverywhereModel::Refresh()
 {
+	InvalidateSearchCache();
 	AllResults.Reset();
 	for (const TUniquePtr<ISearchEverywhereProvider>& Provider : Providers)
 	{
 		Provider->GatherResults(AllResults);
 	}
+
+	for (const FSearchEverywhereResultPtr& Result : AllResults)
+	{
+		if (Result.IsValid())
+		{
+			Result->CacheNormalizedSearchKeys();
+		}
+	}
+}
+
+void FSearchEverywhereModel::InvalidateSearchCache() const
+{
+	bCachedMatchesValid = false;
+	CachedNormalizedQuery.Reset();
+	CachedKindFilter.Reset();
+	CachedMatchIndices.Reset();
+	ScratchMatchIndices.Reset();
 }
 
 void FSearchEverywhereModel::Search(
@@ -671,64 +843,156 @@ void FSearchEverywhereModel::Search(
 	const int32 MaxResults,
 	const TOptional<ESearchEverywhereResultKind> KindFilter) const
 {
-	struct FScoredResult
+	OutResults.Reset();
+	if (MaxResults <= 0 || AllResults.IsEmpty())
 	{
-		FSearchEverywhereResultPtr Result;
-		int32 Score = 0;
-	};
-
-	TArray<FString> Tokens;
-	Query.ToLower().ParseIntoArrayWS(Tokens);
-	TArray<FScoredResult> ScoredResults;
-
-	for (const FSearchEverywhereResultPtr& Result : AllResults)
-	{
-		if (!Result.IsValid() || !Result->CanExecute() || (KindFilter.IsSet() && Result->Kind != KindFilter.GetValue()))
-		{
-			continue;
-		}
-
-		const FString NormalizedTitle = Result->Title.ToLower();
-		const FString NormalizedSearchText = Result->SearchText.ToLower();
-		int32 Score = 0;
-		bool bMatches = true;
-		for (const FString& Token : Tokens)
-		{
-			const int32 TokenScore = SearchEverywhere::ScoreToken(NormalizedTitle, NormalizedSearchText, Token);
-			if (TokenScore == INDEX_NONE)
-			{
-				bMatches = false;
-				break;
-			}
-			Score += TokenScore;
-		}
-
-		if (bMatches)
-		{
-			Score -= FMath::Min(Result->Title.Len(), 100);
-			ScoredResults.Add({Result, Score});
-		}
+		return;
 	}
 
-	ScoredResults.Sort([](const FScoredResult& Left, const FScoredResult& Right)
+	const FString NormalizedQuery = Query.ToLower();
+	TArray<FString> TokenTexts;
+	NormalizedQuery.ParseIntoArrayWS(TokenTexts);
+	const uint64 QueryCharMask = SearchEverywhereGetCharMask(NormalizedQuery);
+
+	TArray<SearchEverywhere::FQueryToken> Tokens;
+	Tokens.Reserve(TokenTexts.Num());
+	for (FString& TokenText : TokenTexts)
+	{
+		SearchEverywhere::FQueryToken& Token = Tokens.AddDefaulted_GetRef();
+		Token.Mask = SearchEverywhereGetCharMask(TokenText);
+		Token.FirstCharBit = SearchEverywhereGetCharBit(TokenText[0]);
+		Token.Text = MoveTemp(TokenText);
+	}
+
+	// Tokens match by AND over substrings, so extending the query can only shrink the match set.
+	// Typing is mostly query extension, so narrow within the previous matches instead of rescanning everything.
+	const bool bNarrowFromCache =
+		bCachedMatchesValid
+		&& CachedKindFilter == KindFilter
+		&& !CachedNormalizedQuery.IsEmpty()
+		&& NormalizedQuery.Len() >= CachedNormalizedQuery.Len()
+		&& NormalizedQuery.StartsWith(CachedNormalizedQuery, ESearchCase::CaseSensitive);
+
+	// An empty query gives nothing to narrow from later, so skip recording the match set.
+	const bool bTrackMatches = !Tokens.IsEmpty();
+
+	const auto IsBetter = [this](const SearchEverywhere::FScoredCandidate& Left, const SearchEverywhere::FScoredCandidate& Right)
 	{
 		if (Left.Score != Right.Score)
 		{
 			return Left.Score > Right.Score;
 		}
-		if (Left.Result->Kind != Right.Result->Kind)
-		{
-			return static_cast<uint8>(Left.Result->Kind) < static_cast<uint8>(Right.Result->Kind);
-		}
-		return Left.Result->Title < Right.Result->Title;
-	});
 
-	OutResults.Reset();
-	const int32 ResultCount = FMath::Min(MaxResults, ScoredResults.Num());
-	OutResults.Reserve(ResultCount);
-	for (int32 Index = 0; Index < ResultCount; ++Index)
+		const FSearchEverywhereResult& LeftResult = *AllResults[Left.Index];
+		const FSearchEverywhereResult& RightResult = *AllResults[Right.Index];
+		if (LeftResult.Kind != RightResult.Kind)
+		{
+			return static_cast<uint8>(LeftResult.Kind) < static_cast<uint8>(RightResult.Kind);
+		}
+		return LeftResult.Title < RightResult.Title;
+	};
+	const auto IsWorse = [&IsBetter](const SearchEverywhere::FScoredCandidate& Left, const SearchEverywhere::FScoredCandidate& Right)
 	{
-		OutResults.Add(ScoredResults[Index].Result);
+		return IsBetter(Right, Left);
+	};
+
+	const int32 SelectionBudget = FMath::Min(SearchEverywhere::GetSelectionBudget(MaxResults), AllResults.Num());
+	TArray<SearchEverywhere::FScoredCandidate> TopCandidates;
+	TopCandidates.Reserve(SelectionBudget);
+
+	ScratchMatchIndices.Reset();
+	if (bTrackMatches)
+	{
+		ScratchMatchIndices.Reserve(bNarrowFromCache ? CachedMatchIndices.Num() : AllResults.Num());
+	}
+
+	// CanExecute hits the asset registry and console manager, so it runs only on the selected top candidates.
+	const auto ConsiderCandidate = [&](const int32 Index)
+	{
+		const FSearchEverywhereResult* Result = AllResults[Index].Get();
+		if (!Result || (KindFilter.IsSet() && Result->Kind != KindFilter.GetValue()))
+		{
+			return;
+		}
+
+		// One instruction rejects everything missing a character the query needs, before any string work.
+		if ((Result->SearchCharMask & QueryCharMask) != QueryCharMask)
+		{
+			return;
+		}
+
+		int32 Score = 0;
+		for (const SearchEverywhere::FQueryToken& Token : Tokens)
+		{
+			const int32 TokenScore = SearchEverywhere::ScoreToken(*Result, Token);
+			if (TokenScore == INDEX_NONE)
+			{
+				return;
+			}
+			Score += TokenScore;
+		}
+		Score -= FMath::Min(Result->Title.Len(), 100);
+
+		if (bTrackMatches)
+		{
+			ScratchMatchIndices.Add(Index);
+		}
+
+		const SearchEverywhere::FScoredCandidate Candidate{Index, Score};
+		if (TopCandidates.Num() < SelectionBudget)
+		{
+			TopCandidates.Add(Candidate);
+			SearchEverywhere::SiftUpWorst(TopCandidates, TopCandidates.Num() - 1, IsWorse);
+		}
+		else if (IsBetter(Candidate, TopCandidates[0]))
+		{
+			TopCandidates[0] = Candidate;
+			SearchEverywhere::SiftDownWorst(TopCandidates, 0, IsWorse);
+		}
+	};
+
+	if (bNarrowFromCache)
+	{
+		for (const int32 Index : CachedMatchIndices)
+		{
+			ConsiderCandidate(Index);
+		}
+	}
+	else
+	{
+		for (int32 Index = 0; Index < AllResults.Num(); ++Index)
+		{
+			ConsiderCandidate(Index);
+		}
+	}
+
+	if (bTrackMatches)
+	{
+		Swap(CachedMatchIndices, ScratchMatchIndices);
+		CachedNormalizedQuery = NormalizedQuery;
+		CachedKindFilter = KindFilter;
+		bCachedMatchesValid = true;
+	}
+	else
+	{
+		InvalidateSearchCache();
+	}
+
+	TopCandidates.Sort(IsBetter);
+
+	OutResults.Reserve(FMath::Min(MaxResults, TopCandidates.Num()));
+	for (const SearchEverywhere::FScoredCandidate& Candidate : TopCandidates)
+	{
+		if (OutResults.Num() >= MaxResults)
+		{
+			break;
+		}
+
+		const FSearchEverywhereResultPtr& Result = AllResults[Candidate.Index];
+		if (Result.IsValid() && Result->CanExecute())
+		{
+			OutResults.Add(Result);
+		}
 	}
 }
 
